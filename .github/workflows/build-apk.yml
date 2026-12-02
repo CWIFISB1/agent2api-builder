@@ -1,0 +1,160 @@
+name: build-apk
+
+# ── 这个仓库只做一件事：把私有源码仓的 Android 端编成 APK ──────────
+#
+# 为什么源码在私有仓、工作流在公有仓：
+#   · 源码（含自研改动）不进公开仓库；
+#   · GitHub Actions 对**公开仓库**的 ubuntu runner 不计分钟数，构建成本落在
+#     免费的这一侧；
+#   · 私有仓只放代码，不跑流水线，也就不占用私有仓的额度。
+#
+# 私有源码由 `SOURCE_REPO` 变量指定，取用它的 token 放在 `SOURCE_TOKEN`
+# secret 里（对该私有仓有 contents:read 即可）。
+#
+# ── 签名 ──────────────────────────────────────────────────────
+# APK 必须签名，Android 不接受未签名的 release 包。四个 secret：
+#   ANDROID_KEYSTORE_BASE64   agent2api-release.jks 的 base64（单行）
+#   ANDROID_KEYSTORE_PASSWORD keystore 的 storePassword
+#   ANDROID_KEY_ALIAS         keyAlias
+#   ANDROID_KEY_PASSWORD      keyPassword
+# ⚠ 密钥换不得：换了签名就不一致，已装用户无法覆盖升级。密钥另存一份到
+#   私有仓之外的安全位置，secret 只是副本。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓的分支 / 标签 / 提交（默认 main）'
+        required: false
+        default: 'main'
+        type: string
+      release_tag:
+        description: '可选：把产物挂到这个 Release 标签上（留空则只存 artifact）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出私有源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          # 私有仓的提交历史对构建没用，只取工作树
+          fetch-depth: 1
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          # 两个 lock 文件都要列：mobile 的构建依赖 ui-kit 的源码与样式
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+
+      # Capacitor 8 生成的 capacitor.build.gradle 要求 Java 21
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/mobile ci
+
+      - name: 还原 APK 签名密钥
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ]   || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ]         || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ]      || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 secret:$missing"
+            echo "APK 必须签名才能安装，流水线不产未签名包。"
+            exit 1
+          fi
+
+          cd desktop-tauri/mobile/android
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > agent2api-release.jks
+          # 用 printf 而不是 heredoc：YAML 块标量会给每行加缩进，
+          # heredoc 的结束符必须顶格，缩进后会一直读到文件尾
+          printf 'storeFile=../agent2api-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
+            > keystore.properties
+          ls -l agent2api-release.jks
+
+      - name: 构建 APK
+        run: |
+          cd desktop-tauri/mobile/android
+
+          # gradle.properties 里的 org.gradle.java.home 是本机 Windows 路径，
+          # Linux runner 上不存在，删掉让它回落到 setup-java 的 JAVA_HOME
+          sed -i '/^org\.gradle\.java\.home=/d' gradle.properties
+
+          # wrapper 默认走国内镜像，runner 在海外走官方源
+          sed -i 's|^distributionUrl=.*|distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip|' \
+            gradle/wrapper/gradle-wrapper.properties
+
+          # 入库的 gradlew 是 100644（Windows 生成，没有执行位）
+          chmod +x gradlew
+
+          # 先出 Web 产物再同步进原生工程：
+          #   tsc --noEmit → vite build --mode apk（产物落 android-www/）
+          #   → cap sync android
+          # ⚠ 只回一级：当前位置是 mobile/android，上一级 mobile 才是 package
+          cd ..
+          npm run build:apk
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+      - name: 打包并生成校验和
+        id: pack
+        run: |
+          version="$(node -p "require('./desktop-tauri/mobile/package.json').version")"
+          src="desktop-tauri/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          [ -f "$src" ] || { echo "::error::没有产出 $src"; exit 1; }
+
+          mkdir -p dist
+          cp "$src" "dist/Agent2API-$version.apk"
+          ( cd dist && sha256sum "Agent2API-$version.apk" > "Agent2API-$version.apk.sha256" )
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          ls -lh dist
+          cat "dist/Agent2API-$version.apk.sha256"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 挂到 Release（可选）
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --notes "Android APK 构建产物"
+          gh release upload "$TAG" dist/* --clobber
