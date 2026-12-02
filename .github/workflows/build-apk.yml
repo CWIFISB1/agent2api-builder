@@ -107,6 +107,7 @@ jobs:
           export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang++"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
+          export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android${API_LEVEL} --sysroot=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
           cargo build --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
             --bin agent2api-server --target aarch64-linux-android --release
