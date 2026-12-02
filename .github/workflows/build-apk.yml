@@ -71,10 +71,50 @@ jobs:
       - name: 设置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
 
+      - name: 缓存 Cargo registry、git 与 Android target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.rustup/toolchains
+          key: android-arm64-${{ runner.os }}-${{ hashFiles('desktop-tauri/src-tauri/Cargo.lock', 'desktop-tauri/src-tauri/server/Cargo.toml', 'desktop-tauri/src-tauri/.cargo/config.toml') }}
+          restore-keys: |
+            android-arm64-${{ runner.os }}-
+
+      - name: 安装 Rust Android 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
       - name: 安装依赖
         run: |
           npm --prefix desktop-tauri/ui-kit ci
           npm --prefix desktop-tauri/mobile ci
+
+      - name: 构建 arm64 内嵌网关
+        env:
+          CARGO_BUILD_JOBS: 2
+          CARGO_TERM_COLOR: never
+        run: |
+          # Rust Android linker 使用 runner 自带 NDK；不编译 Linux CLI 的
+          # jemalloc/Windows 服务分支，只产出 APK 内需要的 arm64 ELF。
+          export NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/$(ls -1 ${ANDROID_HOME}/ndk | tail -1)}"
+          export API_LEVEL=24
+          export TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
+          test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          cargo build --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
+            --bin agent2api-server --target aarch64-linux-android --release
+          mkdir -p desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a
+          cp target/aarch64-linux-android/release/agent2api-server \
+            desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
+          file desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
+          chmod 644 desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
 
       - name: 还原 APK 签名密钥
         env:
