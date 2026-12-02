@@ -154,7 +154,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.release_tag }}
+          # gh 默认按**当前工作目录**的 git 远端推断仓库 —— 这里检出的是私有源码仓，
+          # 不显式指定就会把 Release 建到源码仓上（曾报 HTTP 404）。构建仓由
+          # GITHUB_REPOSITORY 给出，必须显式传 -R。
+          TARGET: ${{ github.repository }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "$TAG" --notes "Android APK 构建产物"
-          gh release upload "$TAG" dist/* --clobber
+          gh release view "$TAG" -R "$TARGET" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$TARGET" --title "$TAG" --notes "Android APK 构建产物（源码：${{ vars.SOURCE_REPO }} @ ${{ inputs.ref }}）"
+          gh release upload "$TAG" -R "$TARGET" dist/* --clobber
