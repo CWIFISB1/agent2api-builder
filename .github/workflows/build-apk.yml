@@ -205,12 +205,23 @@ jobs:
 
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           "$tools/apksigner" verify --verbose "$src"
-          manifest="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$src")"
-          printf '%s' "$manifest" | grep -q 'android:extractNativeLibs="true"'
-          printf '%s' "$manifest" | grep -q 'android:foregroundServiceType="specialUse"'
-          python3 - "$src" <<'PY'
+          manifest="$RUNNER_TEMP/agent2api-manifest.xml"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$src" > "$manifest"
+          python3 - "$src" "$manifest" <<'PY'
           import hashlib, struct, sys, zipfile
+          import xml.etree.ElementTree as ET
           from pathlib import Path
+          android = '{http://schemas.android.com/apk/res/android}'
+          app = ET.parse(sys.argv[2]).getroot().find('application')
+          assert app is not None, 'APK manifest is missing application'
+          extracted = app.get(android + 'extractNativeLibs')
+          assert extracted == 'true', f'expected extractNativeLibs=true, got {extracted!r}'
+          service = next((s for s in app.findall('service') if s.get(android + 'name') in ('.GatewayService', 'com.agent2api.mobile.GatewayService')), None)
+          assert service is not None, 'APK manifest is missing GatewayService'
+          foreground = service.get(android + 'foregroundServiceType', '')
+          # apkanalyzer may print the compiled flag as a number instead of its name.
+          assert foreground == 'specialUse' or int(foreground, 0) == 0x40000000, f'expected specialUse foreground service, got {foreground!r}'
+          print(f'Verified APK manifest: extractNativeLibs={extracted}, foregroundServiceType={foreground}')
           entry = 'lib/arm64-v8a/libagent2api_gateway.so'
           with zipfile.ZipFile(sys.argv[1]) as apk:
               assert all(n.split('/')[1] == 'arm64-v8a' for n in apk.namelist() if n.startswith('lib/') and n.endswith('.so'))
