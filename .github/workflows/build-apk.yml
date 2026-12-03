@@ -50,6 +50,7 @@ jobs:
           ref: ${{ inputs.ref }}
           # 私有仓的提交历史对构建没用，只取工作树
           fetch-depth: 1
+          persist-credentials: false
 
       - name: 安装 Node
         uses: actions/setup-node@v4
@@ -71,22 +72,35 @@ jobs:
       - name: 设置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
 
-      - name: 缓存 Cargo registry、git 与 Android target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            ~/.rustup/toolchains
-          key: android-arm64-${{ runner.os }}-${{ hashFiles('desktop-tauri/src-tauri/Cargo.lock', 'desktop-tauri/src-tauri/server/Cargo.toml', 'desktop-tauri/src-tauri/.cargo/config.toml') }}
-          restore-keys: |
-            android-arm64-${{ runner.os }}-
-
       - name: 安装 Rust Android 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
+
+      # 只缓存依赖；rust-cache 会剔除 workspace 自身的编译产物。
+      # 不缓存 rustup、源码工作树、签名文件或 git 凭据。
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+          shared-key: android-arm64-api24-rust1.100.1-ndk28.2-16k
+          cache-workspace-crates: 'false'
+          cache-on-failure: 'true'
+          cache-bin: 'false'
+
+      - name: 缓存 Android NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ndk-${{ runner.os }}-${{ runner.arch }}-28.2.13676358
+
+      - name: 准备固定版本 NDK
+        run: |
+          ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          fi
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
 
       - name: 安装依赖
         run: |
@@ -98,9 +112,7 @@ jobs:
           CARGO_BUILD_JOBS: 2
           CARGO_TERM_COLOR: never
         run: |
-          # Rust Android linker 使用 runner 自带 NDK；不编译 Linux CLI 的
-          # jemalloc/Windows 服务分支，只产出 APK 内需要的 arm64 ELF。
-          export NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/$(ls -1 ${ANDROID_HOME}/ndk | tail -1)}"
+          export NDK_HOME="$ANDROID_NDK_HOME"
           export API_LEVEL=24
           export TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
@@ -108,14 +120,21 @@ jobs:
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
           export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android${API_LEVEL} --sysroot=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
           test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
-          cargo build --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
+          cargo build --locked --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
             --bin agent2api-server --target aarch64-linux-android --release
-          mkdir -p desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a
-          cp target/aarch64-linux-android/release/agent2api-server \
-            desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
-          file desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
-          chmod 644 desktop-tauri/mobile/android/app/src/main/assets/native/arm64-v8a/agent2api-server
+          binary=target/aarch64-linux-android/release/agent2api-server
+          native=desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$native"
+          "$TOOLCHAIN/llvm-strip" --strip-debug "$binary"
+          cp "$binary" "$native/libagent2api_gateway.so"
+          if "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep -q 'Shared library: \[libc++_shared.so\]'; then
+            cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$native/"
+          fi
+          file "$native/libagent2api_gateway.so"
+          "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
+          "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
 
       - name: 还原 APK 签名密钥
         env:
@@ -182,6 +201,35 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           ls -lh dist
           cat "dist/Agent2API-$version.apk.sha256"
+
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$tools/apksigner" verify --verbose "$src"
+          manifest="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$src")"
+          printf '%s' "$manifest" | grep -q 'android:extractNativeLibs="true"'
+          printf '%s' "$manifest" | grep -q 'android:foregroundServiceType="specialUse"'
+          python3 - "$src" <<'PY'
+          import hashlib, struct, sys, zipfile
+          from pathlib import Path
+          entry = 'lib/arm64-v8a/libagent2api_gateway.so'
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              assert all(n.split('/')[1] == 'arm64-v8a' for n in apk.namelist() if n.startswith('lib/') and n.endswith('.so'))
+              assert apk.getinfo(entry).compress_type == zipfile.ZIP_DEFLATED, 'kernel must be extracted by Android'
+              data = apk.read(entry)
+          expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
+          assert data == expected, 'packaging changed the kernel'
+          assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
+          offset = struct.unpack_from('<Q', data, 32)[0]
+          size, count = struct.unpack_from('<HH', data, 54)
+          interpreter = False
+          for i in range(count):
+              kind, flags, pos, va, pa, filesz, memsz, align = struct.unpack_from('<IIQQQQQQ', data, offset + i * size)
+              if kind == 1:
+                  assert align >= 16384, 'kernel requires 16 KiB page alignment'
+              if kind == 3:
+                  interpreter = data[pos:pos + filesz].rstrip(b'\0') == b'/system/bin/linker64'
+          assert interpreter, 'expected Android linker'
+          print('Verified signed APK: arm64 embedded kernel, Android linker, 16 KiB alignment, sha256=' + hashlib.sha256(data).hexdigest())
+          PY
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
