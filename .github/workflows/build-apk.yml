@@ -108,6 +108,9 @@ jobs:
           npm --prefix desktop-tauri/ui-kit ci
           npm --prefix desktop-tauri/mobile ci
 
+      - name: 准备 Android 插件运行时
+        run: python3 scripts/prepare-android-bun.py
+
       - name: 构建 arm64 内嵌网关
         env:
           CARGO_BUILD_JOBS: 2
@@ -227,6 +230,13 @@ jobs:
               assert all(n.split('/')[1] == 'arm64-v8a' for n in apk.namelist() if n.startswith('lib/') and n.endswith('.so'))
               assert apk.getinfo(entry).compress_type == zipfile.ZIP_DEFLATED, 'kernel must be extracted by Android'
               data = apk.read(entry)
+              bun_entry = 'lib/arm64-v8a/libagent2api_bun.so'
+              assert apk.getinfo(bun_entry).compress_type == zipfile.ZIP_DEFLATED, 'Bun must be extracted by Android'
+              bun = apk.read(bun_entry)
+              assert hashlib.sha256(bun).hexdigest() == 'f2970336bfccf36e4e8a408b25c627122f210e941672f184198c31f4dbd377a0', 'packaging changed Android Bun'
+              assert 'assets/gateway-ui/index.html' in apk.namelist(), 'APK is missing the complete console'
+              assert 'assets/gateway-ui.version' in apk.namelist(), 'APK is missing the console version'
+              print('Verified bundled official Android Bun 1.4.2 and complete console')
           expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
           assert data == expected, 'packaging changed the kernel'
           assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
@@ -242,6 +252,21 @@ jobs:
           assert interpreter, 'expected Android linker'
           print('Verified signed APK: arm64 embedded kernel, Android linker, 16 KiB alignment, sha256=' + hashlib.sha256(data).hexdigest())
           PY
+
+      - name: 构建隔离的 Android 真机验证包
+        run: |
+          cd desktop-tauri/mobile/android
+          ./gradlew assembleRelease assembleReleaseAndroidTest --no-daemon -PdevAppIdSuffix=.validation
+          mkdir -p "$RUNNER_TEMP/android-validation"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/android-validation/Agent2API-validation.apk"
+          cp app/build/outputs/apk/androidTest/release/app-release-androidTest.apk "$RUNNER_TEMP/android-validation/Agent2API-validation-test.apk"
+
+      - name: 上传真机验证包
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-validation
+          path: ${{ runner.temp }}/android-validation/*
+          if-no-files-found: error
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
