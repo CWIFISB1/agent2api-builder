@@ -162,6 +162,7 @@ jobs:
             --bin agent2api-server --target aarch64-linux-android --release
           binary=target/aarch64-linux-android/release/agent2api-server
           native=desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a
+          test -f "$binary"
           mkdir -p "$native"
           "$TOOLCHAIN/llvm-strip" --strip-debug "$binary"
           cp "$binary" "$native/libagent2api_gateway.so"
@@ -172,12 +173,24 @@ jobs:
 
           # 断言：产物里不能再出现指针认证指令。带上它们就会在 APK 内 SIGILL，
           # 而这种故障只在真机 app 进程里发作，构建跑绿也看不出来。
-          if "$TOOLCHAIN/llvm-objdump" -d "$binary" | grep -Eq '\b(autiasp|autibsp|paciasp|pacibsp)\b'; then
-            echo "::error::网关内核仍含指针认证指令（autiasp/paciasp），装进 APK 后会 SIGILL"
-            "$TOOLCHAIN/llvm-objdump" -d "$binary" | grep -E '\b(autiasp|autibsp|paciasp|pacibsp)\b' | head -8
+          #
+          # 用字节扫描而不是 llvm-objdump 的助记符匹配：beta.4 那次 objdump 断言
+          # 跑绿了，装进 APK 仍有 54 处 autiasp —— 文本解析漏检不可靠。ARM64 的
+          # PAC 指令是固定 32 位编码，直接按小端字节模式数一遍最稳。
+          pac_hits=0
+          for op in autiasp:bf2303d5 autibsp:ff2303d5 paciasp:5f2303d5 pacibsp:7f2303d5; do
+            name=${op%%:*}
+            hex=${op##*:}
+            count=$(od -An -v -tx1 "$binary" | tr -d ' \n' | grep -o "$hex" | wc -l | tr -d ' ')
+            echo "  $name: $count"
+            pac_hits=$((pac_hits + count))
+          done
+          if [ "$pac_hits" -ne 0 ]; then
+            echo "::error::网关内核仍含 $pac_hits 处指针认证指令，装进 APK 后会 SIGILL"
+            "$TOOLCHAIN/llvm-objdump" -d "$binary" | grep -E '\b(autiasp|autibsp|paciasp|pacibsp)\b' | head -8 || true
             exit 1
           fi
-          echo "已确认网关内核不含指针认证指令"
+          echo "已确认网关内核不含指针认证指令（字节扫描）"
           "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
           "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
       - name: 还原 APK 签名密钥
