@@ -57,9 +57,11 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-          # 两个 lock 文件都要列：mobile 的构建依赖 ui-kit 的源码与样式
+          # 三个 lock 文件都要列：mobile 依赖 ui-kit 的源码与样式，
+          # 而 ui/islands/* 是 ui-islands 的构建产物（mobile 打包时整棵 ui/ 进 APK）
           cache-dependency-path: |
             desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/ui-islands/package-lock.json
             desktop-tauri/mobile/package-lock.json
 
       # Capacitor 8 生成的 capacitor.build.gradle 要求 Java 21
@@ -106,7 +108,13 @@ jobs:
       - name: 安装依赖
         run: |
           npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/ui-islands ci
           npm --prefix desktop-tauri/mobile ci
+
+      # 内嵌控制台（ui/islands/*）是 ui-islands 的构建产物，且会被 mobile 整棵复制进
+      # assets/gateway-ui。必须在 mobile 打包前重建，否则 APK 里跑的是入库旧产物。
+      - name: 构建内嵌控制台岛
+        run: npm --prefix desktop-tauri/ui-islands run build
 
       - name: 准备 Android 插件运行时
         run: python3 scripts/prepare-android-bun.py
@@ -237,6 +245,19 @@ jobs:
               assert 'assets/gateway-ui/index.html' in apk.namelist(), 'APK is missing the complete console'
               assert 'assets/gateway-ui.version' in apk.namelist(), 'APK is missing the console version'
               print('Verified bundled official Android Bun 1.4.2 and complete console')
+
+              # 本轮自研入口：工具栏两个按钮 → iframe 消息 → Key 面板 / 独立守卫分类
+              key_viewer = apk.read('assets/gateway-ui/key-viewer.js').decode('utf-8')
+              assert "invoke('api_request'" in key_viewer, 'key viewer must use the management API bridge'
+              assert 'credentials' not in key_viewer.split('invoke(')[0][-400:], 'key viewer must not fall back to same-origin fetch'
+              app_js = apk.read('assets/gateway-ui/app.js').decode('utf-8')
+              assert 'agent2api:android-tool' in app_js, 'console must handle the Android toolbar message'
+              assert "showCategory?.('guard')" in app_js, 'console must open the standalone guard category'
+              islands = apk.read('assets/gateway-ui/islands/ui.js').decode('utf-8')
+              assert '平台守卫' in islands, 'guard settings category is missing from the bundled console'
+              assert '多模态 / 能力' in islands, 'custom provider capability column is missing'
+              assert '拉黑' in islands, 'custom provider blocklist control is missing'
+              print('Verified Android toolbar entries, key viewer bridge and guard settings category')
           expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
           assert data == expected, 'packaging changed the kernel'
           assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
