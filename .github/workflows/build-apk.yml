@@ -119,6 +119,13 @@ jobs:
       - name: 准备 Android 插件运行时
         run: python3 scripts/prepare-android-bun.py
 
+      # NDK r28 的 clang 默认开 `-mbranch-protection=standard`，会在网关里编出
+      # `autiasp` / `paciasp` 指针认证指令。APK 内由 zygote fork 出来的子进程会
+      # 继承 PAC，但 .so 自身没带 `.note.gnu.property` 的 PAC 特性位 —— 系统不给
+      # 它签栈，`autiasp` 在 tokio 工作线程上认证失败，进程直接 SIGILL（退出码
+      # 132）。同一份二进制在 adb shell 里跑是好的（shell 进程不启用 PAC），所以
+      # 这个坑只在装进 APK 后暴露。这里显式关掉分支保护：C 依赖走 CFLAGS，
+      # Rust 侧走 `-C target-feature=-pac-ret`。
       - name: 构建 arm64 内嵌网关
         env:
           CARGO_BUILD_JOBS: 2
@@ -127,11 +134,31 @@ jobs:
           export NDK_HOME="$ANDROID_NDK_HOME"
           export API_LEVEL=24
           export TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
-          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang++"
+          # NDK r28 的 clang 默认带 `-mbranch-protection=standard`，会把 `paciasp` /
+          # `autiasp` 编进 SQLite、zstd、ring 这些 C 依赖。APK 内由 zygote fork 出来的
+          # 子进程启用了 PAC（pac_enabled_keys=0xf），这些指令在其中会触发 SIGILL
+          # （退出码 132），网关刚启动就死。同一份二进制用 adb shell 跑却正常，因为
+          # shell 进程不启用 PAC —— 这个坑只在装进 APK 后才暴露。
+          #
+          # 用包装脚本强制给每一运 C/C++ 编译都加 `-mbranch-protection=none`：
+          # 这比依赖 cc crate 识别 `CFLAGS_<target>` 命名规则更确定。
+          cc_wrapper="$RUNNER_TEMP/android-cc"
+          cxx_wrapper="$RUNNER_TEMP/android-cxx"
+          printf '#!/bin/sh
+exec "%s/aarch64-linux-android%s-clang" -mbranch-protection=none "$@"
+' "$TOOLCHAIN" "$API_LEVEL" > "$cc_wrapper"
+          printf '#!/bin/sh
+exec "%s/aarch64-linux-android%s-clang++" -mbranch-protection=none "$@"
+' "$TOOLCHAIN" "$API_LEVEL" > "$cxx_wrapper"
+          chmod +x "$cc_wrapper" "$cxx_wrapper"
+          export CC_aarch64_linux_android="$cc_wrapper"
+          export CXX_aarch64_linux_android="$cxx_wrapper"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
           export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android${API_LEVEL} --sysroot=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          # 关掉指针认证，避免 APK 内 SIGILL（见本步骤上方的说明）。
+          export CFLAGS_aarch64_linux_android='-mbranch-protection=none'
+          export CXXFLAGS_aarch64_linux_android='-mbranch-protection=none'
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
           test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
           cargo build --locked --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
@@ -145,6 +172,13 @@ jobs:
             cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$native/"
           fi
           file "$native/libagent2api_gateway.so"
+          # 断言：产物里不能再出现指针认证指令。带上它们就会在 APK 内 SIGILL，
+          # 而这种故障只在真机 app 进程里发作，构建跑绿也看不出来。
+          if "$TOOLCHAIN/llvm-objdump" -d "$binary" | grep -Eq '\b(autiasp|autibsp|paciasp|pacibsp)\b'; then
+            echo "::error::网关内核仍含指针认证指令（autiasp/paciasp），装进 APK 后会 SIGILL"
+            exit 1
+          fi
+          echo "已确认网关内核不含指针认证指令"
           "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
           "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
 
