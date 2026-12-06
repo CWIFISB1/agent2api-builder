@@ -171,26 +171,23 @@ jobs:
           fi
           file "$native/libagent2api_gateway.so"
 
-          # 断言：产物里不能再出现指针认证指令。带上它们就会在 APK 内 SIGILL，
-          # 而这种故障只在真机 app 进程里发作，构建跑绿也看不出来。
+          # 指针认证（PAC）必须清干净：APK 里的网关进程由 zygote fork 出来，
+          # 继承了 pac_enabled_keys=0xf。beta.4 的真机 tombstone 已经证实，
+          # 崩溃 PC 处就是 `bf 23 03 d5`(autiasp) 紧跟一条 ret —— 该函数只做
+          # 认证、从来没做过配对签名，第一条就 ILL_ILLOPN 杀掉进程。
           #
-          # 用字节扫描而不是 llvm-objdump 的助记符匹配：beta.4 那次 objdump 断言
-          # 跑绿了，装进 APK 仍有 54 处 autiasp —— 文本解析漏检不可靠。ARM64 的
-          # PAC 指令是固定 32 位编码，直接按小端字节模式数一遍最稳。
-          pac_hits=0
-          for op in autiasp:bf2303d5 autibsp:ff2303d5 paciasp:5f2303d5 pacibsp:7f2303d5; do
-            name=${op%%:*}
-            hex=${op##*:}
-            count=$(od -An -v -tx1 "$binary" | tr -d ' \n' | grep -o "$hex" | wc -l | tr -d ' ')
-            echo "  $name: $count"
-            pac_hits=$((pac_hits + count))
-          done
-          if [ "$pac_hits" -ne 0 ]; then
-            echo "::error::网关内核仍含 $pac_hits 处指针认证指令，装进 APK 后会 SIGILL"
-            "$TOOLCHAIN/llvm-objdump" -d "$binary" | grep -E '\b(autiasp|autibsp|paciasp|pacibsp)\b' | head -8 || true
-            exit 1
-          fi
-          echo "已确认网关内核不含指针认证指令（字节扫描）"
+          # 靠 -mbranch-protection=none / -C target-feature=-pauth 逐个堵源头
+          # 不可靠：这两个开关 beta.4 就开过，产物里仍有 54 处 autiasp（.text 里
+          # paciasp 反而只有 43 处）。官方预编译的 Bun 运行时更是完全没法重编，
+          # libagent2api_bun.so 里就有 561 处 autiasp。所以这里对最终二进制做一次
+          # 确定性改写：把签名/认证指令换成 nop、带认证返回换成 ret。等长替换，
+          # 段偏移与符号地址不变，行为等同于一份从没开过 PAC 的代码。
+          #
+          # 不要再用 llvm-objdump | grep 做门禁：beta.4 那次它跑绿了，APK 里却有
+          # 54 处 autiasp。下面的检查用同一个脚本重新解析 ELF 段，逐条指令确认。
+          python3 scripts/strip-pac.py "$binary"
+          python3 scripts/strip-pac.py --check "$binary"
+          echo "已确认网关内核不含指针认证指令（可执行段逐指令改写）"
           "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
           "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
       - name: 还原 APK 签名密钥
@@ -219,6 +216,17 @@ jobs:
             "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
             > keystore.properties
           ls -l agent2api-release.jks
+
+      # 官方 Android Bun 是预编译二进制，改不动源码，只能在打包前补齐：
+      # 它内部有 561 处 autiasp / 358 处 paciasp，放进 APK 后一旦被当子进程拉起
+      # 就会 SIGILL。这里对 jniLibs 里的副本做同样的确定性改写。
+      - name: 清理 Bun 运行时的指针认证
+        run: |
+          set -euo pipefail
+          bun=desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_bun.so
+          test -f "$bun"
+          python3 scripts/strip-pac.py "$bun"
+          python3 scripts/strip-pac.py --check "$bun"
 
       - name: 构建 APK
         run: |
@@ -264,7 +272,7 @@ jobs:
           manifest="$RUNNER_TEMP/agent2api-manifest.xml"
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$src" > "$manifest"
           python3 - "$src" "$manifest" <<'PY'
-          import hashlib, struct, sys, zipfile
+          import hashlib, struct, subprocess, sys, zipfile
           import xml.etree.ElementTree as ET
           from pathlib import Path
           android = '{http://schemas.android.com/apk/res/android}'
@@ -286,7 +294,14 @@ jobs:
               bun_entry = 'lib/arm64-v8a/libagent2api_bun.so'
               assert apk.getinfo(bun_entry).compress_type == zipfile.ZIP_DEFLATED, 'Bun must be extracted by Android'
               bun = apk.read(bun_entry)
-              assert hashlib.sha256(bun).hexdigest() == 'f2970336bfccf36e4e8a408b25c627122f210e941672f184198c31f4dbd377a0', 'packaging changed Android Bun'
+              assert bun[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', bun, 16) == (3, 183), 'bundled Bun must be an arm64 PIE'
+              # Bun 是官方预编译二进制，前置步骤已经把可执行段里的指针认证指令改成等价的无认证指令，
+              # 所以不能再比对官方 SHA-256（与改写互相矛盾）。改为把 APK 里的副本落盘，
+              # 用同一个脚本按 ELF 段地址逐指令复检，确保打进去的就是改写过的版本。
+              staged = Path(sys.argv[1]).with_suffix('.bun.so')
+              staged.write_bytes(bun)
+              assert subprocess.run(['python3', 'scripts/strip-pac.py', '--check', str(staged)]).returncode == 0, 'bundled Bun still has pointer authentication'
+              staged.unlink()
               assert 'assets/gateway-ui/index.html' in apk.namelist(), 'APK is missing the complete console'
               assert 'assets/gateway-ui.version' in apk.namelist(), 'APK is missing the console version'
               print('Verified bundled official Android Bun 1.4.2 and complete console')
