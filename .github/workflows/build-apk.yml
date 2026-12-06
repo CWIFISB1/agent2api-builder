@@ -165,11 +165,6 @@ jobs:
           test -f "$binary"
           mkdir -p "$native"
           "$TOOLCHAIN/llvm-strip" --strip-debug "$binary"
-          cp "$binary" "$native/libagent2api_gateway.so"
-          if "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep -q 'Shared library: \[libc++_shared.so\]'; then
-            cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$native/"
-          fi
-          file "$native/libagent2api_gateway.so"
 
           # 指针认证（PAC）必须清干净：APK 里的网关进程由 zygote fork 出来，
           # 继承了 pac_enabled_keys=0xf。beta.4 的真机 tombstone 已经证实，
@@ -183,11 +178,22 @@ jobs:
           # 确定性改写：把签名/认证指令换成 nop、带认证返回换成 ret。等长替换，
           # 段偏移与符号地址不变，行为等同于一份从没开过 PAC 的代码。
           #
+          # ⚠ 必须先改写、后 cp：beta.6 把改写写在 cp 之后，打进 APK 的仍是改写前
+          # 的副本，装机后照样 SIGILL（tombstone 里 autiasp 还是 54 处）。
+          #
           # 不要再用 llvm-objdump | grep 做门禁：beta.4 那次它跑绿了，APK 里却有
           # 54 处 autiasp。下面的检查用同一个脚本重新解析 ELF 段，逐条指令确认。
           python3 scripts/strip-pac.py "$binary"
-          python3 scripts/strip-pac.py --check "$binary"
-          echo "已确认网关内核不含指针认证指令（可执行段逐指令改写）"
+          cp "$binary" "$native/libagent2api_gateway.so"
+          if "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep -q 'Shared library: \[libc++_shared.so\]'; then
+            cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$native/"
+          fi
+          file "$native/libagent2api_gateway.so"
+
+          # 校验 jniLibs 里的最终副本（也就是会被打进 APK 的那一份），而不是构建目录里的
+          # 中间产物 —— 只有这样才能发现“改写发生在 cp 之后”这类顺序错误。
+          python3 scripts/strip-pac.py --check "$native/libagent2api_gateway.so"
+          echo "已确认打进 APK 的网关内核不含指针认证指令（可执行段逐指令改写）"
           "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
           "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
       - name: 还原 APK 签名密钥
@@ -320,6 +326,13 @@ jobs:
               print('Verified Android toolbar entries, key viewer bridge and guard settings category')
           expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
           assert data == expected, 'packaging changed the kernel'
+          # 最后一道门：直接对 APK 里的内核副本跑 PAC 检查。beta.6 的构建步骤虽然
+          # 改写了构建目录里的中间产物，但 cp 发生在改写之前，装进 APK 的仍是带
+          # 54 处 autiasp 的旧副本，装机后照样 SIGILL。这里按 ELF 段地址逐指令复检。
+          staged_kernel = Path(sys.argv[1]).with_suffix('.kernel.so')
+          staged_kernel.write_bytes(data)
+          assert subprocess.run(['python3', 'scripts/strip-pac.py', '--check', str(staged_kernel)]).returncode == 0, 'kernel inside APK still has pointer authentication'
+          staged_kernel.unlink()
           assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
           offset = struct.unpack_from('<Q', data, 32)[0]
           size, count = struct.unpack_from('<HH', data, 54)
