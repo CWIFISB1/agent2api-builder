@@ -124,8 +124,7 @@ jobs:
       # 继承 PAC，但 .so 自身没带 `.note.gnu.property` 的 PAC 特性位 —— 系统不给
       # 它签栈，`autiasp` 在 tokio 工作线程上认证失败，进程直接 SIGILL（退出码
       # 132）。同一份二进制在 adb shell 里跑是好的（shell 进程不启用 PAC），所以
-      # 这个坑只在装进 APK 后暴露。这里显式关掉分支保护：C 依赖走 CFLAGS，
-      # Rust 侧走 `-C target-feature=-pac-ret`。
+      # 这个坑只在装进 APK 后暴露。这里用编译器包装脚本关掉分支保护。
       - name: 构建 arm64 内嵌网关
         env:
           CARGO_BUILD_JOBS: 2
@@ -144,12 +143,8 @@ jobs:
           # 这比依赖 cc crate 识别 `CFLAGS_<target>` 命名规则更确定。
           cc_wrapper="$RUNNER_TEMP/android-cc"
           cxx_wrapper="$RUNNER_TEMP/android-cxx"
-          printf '#!/bin/sh
-exec "%s/aarch64-linux-android%s-clang" -mbranch-protection=none "$@"
-' "$TOOLCHAIN" "$API_LEVEL" > "$cc_wrapper"
-          printf '#!/bin/sh
-exec "%s/aarch64-linux-android%s-clang++" -mbranch-protection=none "$@"
-' "$TOOLCHAIN" "$API_LEVEL" > "$cxx_wrapper"
+          printf '#!/bin/sh\nexec "%s/aarch64-linux-android%s-clang" -mbranch-protection=none "$@"\n' "$TOOLCHAIN" "$API_LEVEL" > "$cc_wrapper"
+          printf '#!/bin/sh\nexec "%s/aarch64-linux-android%s-clang++" -mbranch-protection=none "$@"\n' "$TOOLCHAIN" "$API_LEVEL" > "$cxx_wrapper"
           chmod +x "$cc_wrapper" "$cxx_wrapper"
           export CC_aarch64_linux_android="$cc_wrapper"
           export CXX_aarch64_linux_android="$cxx_wrapper"
