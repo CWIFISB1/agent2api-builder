@@ -269,7 +269,14 @@ jobs:
           staged_kernel.write_bytes(data)
           assert subprocess.run(['python3', 'scripts/strip-pac.py', '--check', str(staged_kernel)]).returncode == 0, 'kernel inside APK still has pointer authentication'
           staged_kernel.unlink()
-          assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
+          # e_machine 必须是 EM_AARCH64(183)。e_type 允许 ET_DYN(3) 与 ET_EXEC(2)：
+          # 静态 musl 用 crt1.o 链接出来是 ET_EXEC（非 PIE），而 bionic 时代是
+          # ET_DYN。真正要保证的是"能被 Android 加载"——这由 16 KiB 对齐与
+          # 有无 PT_INTERP 决定，不是 e_type。
+          e_type, e_machine = struct.unpack_from('<HH', data, 16)
+          assert data[:5] == b'\x7fELF\x02', 'kernel is not a 64-bit ELF'
+          assert e_machine == 183, f'kernel is not arm64 (e_machine={e_machine})'
+          assert e_type in (2, 3), f'unexpected ELF type: {e_type}'
           offset = struct.unpack_from('<Q', data, 32)[0]
           size, count = struct.unpack_from('<HH', data, 54)
           interpreter = None
