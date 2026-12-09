@@ -78,7 +78,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.100.1'
-          targets: aarch64-linux-android
+          targets: aarch64-unknown-linux-musl
 
       # 只缓存依赖；rust-cache 会剔除 workspace 自身的编译产物。
       # 不缓存 rustup、源码工作树、签名文件或 git 凭据。
@@ -119,83 +119,19 @@ jobs:
       - name: 准备 Android 插件运行时
         run: python3 scripts/prepare-android-bun.py
 
-      # NDK r28 的 clang 默认开 `-mbranch-protection=standard`，会在网关里编出
-      # `autiasp` / `paciasp` 指针认证指令。APK 内由 zygote fork 出来的子进程会
-      # 继承 PAC，但 .so 自身没带 `.note.gnu.property` 的 PAC 特性位 —— 系统不给
-      # 它签栈，`autiasp` 在 tokio 工作线程上认证失败，进程直接 SIGILL（退出码
-      # 132）。同一份二进制在 adb shell 里跑是好的（shell 进程不启用 PAC），所以
-      # 这个坑只在装进 APK 后暴露。这里用编译器包装脚本关掉分支保护。
-      - name: 构建 arm64 内嵌网关
+      # 网关内核：静态链接 musl，彻底摆脱 bionic libc 的 longjmp 指针认证。
+      # 具体构建/校验逻辑全部在源码仓的 scripts/build-android-gateway.sh，
+      # 这里只负责准备 Rust 工具链并调用它 —— 改构建逻辑不用动 YAML。
+      - name: 构建 arm64 内嵌网关（静态 musl）
         env:
           CARGO_BUILD_JOBS: 2
           CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
-          export NDK_HOME="$ANDROID_NDK_HOME"
-          export API_LEVEL=24
-          export TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # musl 交叉工具链由脚本自己下载缓存（musl.cc 的 aarch64 预编译包）。
+          # NDK 只用来拿 llvm-strip / llvm-readelf。
+          bash scripts/build-android-gateway.sh
 
-          # NDK r28 的 clang 默认开 `-mbranch-protection=standard`，会给 SQLite、zstd、
-          # ring 这些 C 依赖编出 paciasp / autiasp。APK 内由 zygote fork 出来的子进程
-          # 启用了 PAC（pac_enabled_keys=0xf），这些指令在其中直接 SIGILL（退出码 132），
-          # 网关刚启动就死；同一份二进制用 adb shell 跑却正常（shell 进程不启用 PAC）。
-          #
-          # 用包装脚本强制给每一次 C/C++ 编译都加 `-mbranch-protection=none`：这比依赖
-          # cc crate 是否识别 `CFLAGS_<target>` 命名规则更确定。两个包装脚本都必须真正
-          # 生成并导出 —— 少了 CC，C 依赖就退回默认分支保护，产物照样带 PAC 指令。
-          cc_wrapper="$RUNNER_TEMP/android-cc"
-          cxx_wrapper="$RUNNER_TEMP/android-cxx"
-          printf '#!/bin/sh\nexec "%s/aarch64-linux-android%s-clang" -mbranch-protection=none "$@"\n' "$TOOLCHAIN" "$API_LEVEL" > "$cc_wrapper"
-          printf '#!/bin/sh\nexec "%s/aarch64-linux-android%s-clang++" -mbranch-protection=none "$@"\n' "$TOOLCHAIN" "$API_LEVEL" > "$cxx_wrapper"
-          chmod +x "$cc_wrapper" "$cxx_wrapper"
-          export CC_aarch64_linux_android="$cc_wrapper"
-          export CXX_aarch64_linux_android="$cxx_wrapper"
-          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
-          export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-android${API_LEVEL} --sysroot=$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-          # 兜底：即使某个依赖绕开了上面的 CC/CXX，也让它拿到同样的开关。
-          export CFLAGS_aarch64_linux_android='-mbranch-protection=none'
-          export CXXFLAGS_aarch64_linux_android='-mbranch-protection=none'
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
-          test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
-          cargo build --locked --manifest-path desktop-tauri/src-tauri/server/Cargo.toml \
-            --bin agent2api-server --target aarch64-linux-android --release
-          binary=target/aarch64-linux-android/release/agent2api-server
-          native=desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a
-          test -f "$binary"
-          mkdir -p "$native"
-          "$TOOLCHAIN/llvm-strip" --strip-debug "$binary"
-
-          # 指针认证（PAC）必须清干净：APK 里的网关进程由 zygote fork 出来，
-          # 继承了 pac_enabled_keys=0xf。beta.4 的真机 tombstone 已经证实，
-          # 崩溃 PC 处就是 `bf 23 03 d5`(autiasp) 紧跟一条 ret —— 该函数只做
-          # 认证、从来没做过配对签名，第一条就 ILL_ILLOPN 杀掉进程。
-          #
-          # 靠 -mbranch-protection=none / -C target-feature=-pauth 逐个堵源头
-          # 不可靠：这两个开关 beta.4 就开过，产物里仍有 54 处 autiasp（.text 里
-          # paciasp 反而只有 43 处）。官方预编译的 Bun 运行时更是完全没法重编，
-          # libagent2api_bun.so 里就有 561 处 autiasp。所以这里对最终二进制做一次
-          # 确定性改写：把签名/认证指令换成 nop、带认证返回换成 ret。等长替换，
-          # 段偏移与符号地址不变，行为等同于一份从没开过 PAC 的代码。
-          #
-          # ⚠ 必须先改写、后 cp：beta.6 把改写写在 cp 之后，打进 APK 的仍是改写前
-          # 的副本，装机后照样 SIGILL（tombstone 里 autiasp 还是 54 处）。
-          #
-          # 不要再用 llvm-objdump | grep 做门禁：beta.4 那次它跑绿了，APK 里却有
-          # 54 处 autiasp。下面的检查用同一个脚本重新解析 ELF 段，逐条指令确认。
-          python3 scripts/strip-pac.py "$binary"
-          cp "$binary" "$native/libagent2api_gateway.so"
-          if "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep -q 'Shared library: \[libc++_shared.so\]'; then
-            cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$native/"
-          fi
-          file "$native/libagent2api_gateway.so"
-
-          # 校验 jniLibs 里的最终副本（也就是会被打进 APK 的那一份），而不是构建目录里的
-          # 中间产物 —— 只有这样才能发现“改写发生在 cp 之后”这类顺序错误。
-          python3 scripts/strip-pac.py --check "$native/libagent2api_gateway.so"
-          echo "已确认打进 APK 的网关内核不含指针认证指令（可执行段逐指令改写）"
-          "$TOOLCHAIN/llvm-readelf" -l "$binary" | grep -F '/system/bin/linker64'
-          "$TOOLCHAIN/llvm-readelf" -d "$binary" | grep NEEDED
       - name: 还原 APK 签名密钥
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -336,15 +272,23 @@ jobs:
           assert data[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', data, 16) == (3, 183), 'expected arm64 PIE'
           offset = struct.unpack_from('<Q', data, 32)[0]
           size, count = struct.unpack_from('<HH', data, 54)
-          interpreter = False
+          interpreter = None
           for i in range(count):
               kind, flags, pos, va, pa, filesz, memsz, align = struct.unpack_from('<IIQQQQQQ', data, offset + i * size)
               if kind == 1:
                   assert align >= 16384, 'kernel requires 16 KiB page alignment'
               if kind == 3:
-                  interpreter = data[pos:pos + filesz].rstrip(b'\0') == b'/system/bin/linker64'
-          assert interpreter, 'expected Android linker'
-          print('Verified signed APK: arm64 embedded kernel, Android linker, 16 KiB alignment, sha256=' + hashlib.sha256(data).hexdigest())
+                  interpreter = data[pos:pos + filesz].rstrip(b'\0')
+          # v3.6.3-beta.12 起网关是**静态 musl**：不带 PT_INTERP，运行时不加载
+          # /system/bin/linker64。旧断言 "必须是 Android linker" 已不适用 ——
+          # 正是为了摆脱 bionic 的 longjmp 指针认证才改成静态链接。
+          # 这里改为：要么没有解释器（静态），要么若仍有解释器则必须是 Android 的。
+          if interpreter is not None:
+              assert interpreter == b'/system/bin/linker64', f'unexpected interpreter: {interpreter!r}'
+              mode = 'dynamic (Android linker)'
+          else:
+              mode = 'static musl (no interpreter)'
+          print('Verified signed APK: arm64 embedded kernel, ' + mode + ', 16 KiB alignment, sha256=' + hashlib.sha256(data).hexdigest())
           PY
 
       - name: 构建隔离的 Android 真机验证包
