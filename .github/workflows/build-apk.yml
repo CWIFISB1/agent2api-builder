@@ -116,8 +116,55 @@ jobs:
       - name: 构建内嵌控制台岛
         run: npm --prefix desktop-tauri/ui-islands run build
 
+      - name: 缓存固定版本 Bun 和 Zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/agent2api/bun
+            ~/.cache/agent2api-zig
+          key: android-runtimes-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-android-bun.py', 'scripts/build-android-gateway.sh') }}
+
       - name: 准备 Android 插件运行时
         run: python3 scripts/prepare-android-bun.py
+
+      - name: 缓存 Cloudflare Tunnel release APK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/agent2api/cloudflared
+          key: cloudflared-apk-v2.6.6-sha71d48d723c0079ba5927bb084002378c13c698dae5b8d04794378ad7b05eb86b
+
+      - name: 准备 Cloudflare Tunnel native runtime
+        run: |
+          set -euo pipefail
+          url='https://github.com/yuanftop666/CloudflaredTunnel-app/releases/download/v2.6.6/CloudflaredTunnel-v2.6.6.apk'
+          expected='71d48d723c0079ba5927bb084002378c13c698dae5b8d04794378ad7b05eb86b'
+          cache_dir="$HOME/.cache/agent2api/cloudflared"
+          cached="$cache_dir/CloudflaredTunnel-v2.6.6.apk"
+          mkdir -p "$cache_dir"
+          actual=''
+          if [ -s "$cached" ]; then
+            actual="$(sha256sum "$cached" | awk '{print $1}')"
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo 'Cloudflare Tunnel APK cache miss or checksum mismatch; downloading pinned release'
+            tmp="$cached.tmp.$$"
+            trap 'rm -f "$tmp"' EXIT
+            curl --fail --location --retry 3 --output "$tmp" "$url"
+            actual="$(sha256sum "$tmp" | awk '{print $1}')"
+            test "$actual" = "$expected"
+            mv "$tmp" "$cached"
+            trap - EXIT
+          else
+            echo "Cloudflare Tunnel APK cache hit: $cached"
+          fi
+          test "$(sha256sum "$cached" | awk '{print $1}')" = "$expected"
+          apk="$RUNNER_TEMP/CloudflaredTunnel-v2.6.6.apk"
+          cp "$cached" "$apk"
+          mkdir -p desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a
+          unzip -p "$apk" lib/arm64-v8a/libcloudflared.so > desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          test -s desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          sha256sum "$cached" desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libcloudflared.so'
 
       # 网关内核：静态链接 musl，彻底摆脱 bionic libc 的 longjmp 指针认证。
       # 具体构建/校验逻辑全部在源码仓的 scripts/build-android-gateway.sh，
@@ -225,6 +272,11 @@ jobs:
           service = next((s for s in app.findall('service') if s.get(android + 'name') in ('.GatewayService', 'com.agent2api.mobile.GatewayService')), None)
           assert service is not None, 'APK manifest is missing GatewayService'
           foreground = service.get(android + 'foregroundServiceType', '')
+          tunnel_service = next((s for s in app.findall('service') if s.get(android + 'name') in ('.EmbeddedTunnelService', 'com.agent2api.mobile.EmbeddedTunnelService')), None)
+          assert tunnel_service is not None, 'APK manifest is missing EmbeddedTunnelService'
+          assert tunnel_service.get(android + 'process') == ':tunnel', 'Tunnel must run in the isolated :tunnel process'
+          tunnel_foreground = tunnel_service.get(android + 'foregroundServiceType', '')
+          assert tunnel_foreground == 'specialUse' or int(tunnel_foreground, 0) == 0x40000000, 'Tunnel requires persistent specialUse foreground service'
           # apkanalyzer may print the compiled flag as a number instead of its name.
           assert foreground == 'specialUse' or int(foreground, 0) == 0x40000000, f'expected specialUse foreground service, got {foreground!r}'
           print(f'Verified APK manifest: extractNativeLibs={extracted}, foregroundServiceType={foreground}')
@@ -244,6 +296,14 @@ jobs:
               staged.write_bytes(bun)
               assert subprocess.run(['python3', 'scripts/strip-pac.py', '--check', str(staged)]).returncode == 0, 'bundled Bun still has pointer authentication'
               staged.unlink()
+              tunnel_entry = 'lib/arm64-v8a/libcloudflared.so'
+              assert tunnel_entry in apk.namelist(), 'APK is missing the Cloudflare Tunnel native library'
+              assert apk.getinfo(tunnel_entry).compress_type == zipfile.ZIP_DEFLATED, 'cloudflared must be extracted by Android'
+              assert hashlib.sha256(apk.read(tunnel_entry)).hexdigest() == '3970446dd81a0cc3eaec9fa87d8086bbebaa0860a27904b53bdc41f5c5e15c5a', 'cloudflared native library checksum mismatch'
+              assert 'assets/third-party/CloudflaredTunnel-LICENSE.txt' in apk.namelist(), 'Missing upstream MIT license'
+              print('Verified pinned Cloudflare Tunnel arm64 native library')
+              mobile = apk.read('assets/public/mobile.js').decode('utf-8')
+              assert '内网穿透开关' in mobile and 'EmbeddedTunnel' in mobile, 'Tunnel switch missing from packaged UI'
               assert 'assets/gateway-ui/index.html' in apk.namelist(), 'APK is missing the complete console'
               assert 'assets/gateway-ui.version' in apk.namelist(), 'APK is missing the console version'
               print('Verified bundled official Android Bun 1.4.2 and complete console')
