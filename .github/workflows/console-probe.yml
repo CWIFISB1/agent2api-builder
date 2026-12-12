@@ -25,7 +25,9 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
       - name: Install native bridge dependencies
-        run: npm --prefix desktop-tauri/mobile ci
+        run: |
+          npm --prefix desktop-tauri/mobile ci
+          npm --prefix desktop-tauri/mobile run build:apk
       - name: Restore same signing identity
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
