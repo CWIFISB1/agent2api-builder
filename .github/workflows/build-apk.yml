@@ -29,7 +29,7 @@ on:
         default: 'main'
         type: string
       release_tag:
-        description: '可选：把产物挂到这个 Release 标签上（留空则只存 artifact）'
+        description: '可选：自定义 Release 标签；留空按版本和运行 ID 自动发布 APK 直链'
         required: false
         default: ''
         type: string
@@ -380,16 +380,46 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: 挂到 Release（可选）
-        if: ${{ inputs.release_tag != '' }}
+      # 默认发布到公开 builder，绝不向私有源码仓推送标签或上传测试包。
+      - name: 发布免登录 APK Release 直链
+        id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
-          # gh 默认按**当前工作目录**的 git 远端推断仓库 —— 这里检出的是私有源码仓，
-          # 不显式指定就会把 Release 建到源码仓上（曾报 HTTP 404）。构建仓由
-          # GITHUB_REPOSITORY 给出，必须显式传 -R。
           TARGET: ${{ github.repository }}
+          VERSION: ${{ steps.pack.outputs.version }}
+          TAG_OVERRIDE: ${{ inputs.release_tag }}
         run: |
-          gh release view "$TAG" -R "$TARGET" >/dev/null 2>&1 || \
-            gh release create "$TAG" -R "$TARGET" --title "$TAG" --notes "Android APK 构建产物（源码：${{ vars.SOURCE_REPO }} @ ${{ inputs.ref }}）"
-          gh release upload "$TAG" -R "$TARGET" dist/* --clobber
+          set -euo pipefail
+          tag="${TAG_OVERRIDE:-agent2api-${VERSION}-${GITHUB_RUN_ID}}"
+          [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo '::error::无效的 Release 标签'; exit 1; }
+          git check-ref-format "refs/tags/$tag"
+          apk="Agent2API-${VERSION}.apk"
+          (cd dist && sha256sum -c "$apk.sha256")
+          digest="$(sha256sum "dist/$apk" | cut -d' ' -f1)"
+          # 当前目录为私有仓，使用显式 -R 和 builder 的 GITHUB_SHA 指定发布目标。
+          if gh release view "$tag" -R "$TARGET" >/dev/null 2>&1; then
+            gh release upload "$tag" -R "$TARGET" "dist/$apk" "dist/$apk.sha256" --clobber
+          else
+            gh release create "$tag" -R "$TARGET" --target "$GITHUB_SHA" \
+              --title "Agent2API ${VERSION} · Android #${GITHUB_RUN_NUMBER}" \
+              --notes "签名 Android ARM64 APK · [云端构建](${GITHUB_SERVER_URL}/${TARGET}/actions/runs/${GITHUB_RUN_ID})" \
+              "dist/$apk" "dist/$apk.sha256"
+          fi
+          # 取 GitHub 实际返回的长期下载路径，不能发 Actions 归档或临时签名 URL。
+          meta="$(gh api "repos/$TARGET/releases/tags/$tag")"
+          link() {
+            jq -er --arg name "$1" 'select(.draft == false) | .assets[] | select(.name == $name and .state == "uploaded" and .size > 0) | .browser_download_url' <<<"$meta"
+          }
+          url="$(link "$apk")"
+          checksum_url="$(link "$apk.sha256")"
+          [[ "$url" == "$GITHUB_SERVER_URL/$TARGET/releases/download/"* && "$url" == *.apk ]]
+          [[ "$checksum_url" == "$url.sha256" ]]
+          # 匿名 HEAD 只检查公开链接，不下载 APK，也不输出临时签名的跳转地址。
+          for asset in "$url" "$checksum_url"; do
+            curl --proto '=https' --proto-redir '=https' -fsSIL --retry 3 --retry-all-errors --max-time 40 -o /dev/null "$asset"
+          done
+          echo "apk_url=$url" >> "$GITHUB_OUTPUT"
+          echo "checksum_url=$checksum_url" >> "$GITHUB_OUTPUT"
+          printf '### Android APK\n\n[直接下载 %s](%s) · [校验文件](%s)\n\nSHA-256: `%s`\n' \
+            "$apk" "$url" "$checksum_url" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=APK download::$url"
