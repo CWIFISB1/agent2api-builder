@@ -82,14 +82,34 @@ jobs:
 
       # 只缓存依赖；rust-cache 会剔除 workspace 自身的编译产物。
       # 不缓存 rustup、源码工作树、签名文件或 git 凭据。
+      #
+      # 注意 workspaces 里**不要**写 `-> ../../target` 这类重定向：
+      # 它会把 CARGO_TARGET_DIR 改到 desktop-tauri/target，而网关
+      # （scripts/build-android-gateway.sh）实际编译在 workspace 根自己的
+      # target/aarch64-unknown-linux-musl/ 下。重定向后 rust-cache 缓存的是
+      # 一个空目录，网关每次从零编译 —— 实测那一步 337 秒、占总时长 63%。
       - name: 缓存 Cargo 依赖
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop-tauri/src-tauri -> ../../target
+          workspaces: desktop-tauri/src-tauri
           shared-key: android-arm64-api24-rust1.100.1-ndk28.2-16k
           cache-workspace-crates: 'false'
           cache-on-failure: 'true'
           cache-bin: 'false'
+
+      # 交叉编译产物单独缓存：rust-cache 刻意不碰 workspace 自身的产物
+      # （cache-workspace-crates: false），而网关正是 workspace 里的 bin。
+      # key 带 Cargo.lock 哈希：依赖没变就整目录命中，只有改了依赖或源码
+      # 才重编，增量由 cargo 自己判断。
+      - name: 缓存网关交叉编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            desktop-tauri/src-tauri/target/aarch64-unknown-linux-musl
+            desktop-tauri/src-tauri/target/release
+          key: gateway-musl-${{ runner.os }}-${{ hashFiles('desktop-tauri/src-tauri/Cargo.lock', 'desktop-tauri/src-tauri/server/Cargo.toml', 'scripts/build-android-gateway.sh') }}
+          restore-keys: |
+            gateway-musl-${{ runner.os }}-
 
       - name: 缓存 Android NDK
         uses: actions/cache@v4
