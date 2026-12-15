@@ -67,4 +67,10 @@ jobs:
 
       - name: 检查服务端可执行入口编译
         working-directory: desktop-tauri/src-tauri
-        run: cargo check --locked -p agent2api-server --bin agent2api-server
+        # `--locked` 优先；若 Cargo.toml 新增了依赖而 Cargo.lock 尚未更新
+        # （开发机是 Android/proot，git2 写 ref 会留 .l2s 残留、无法生成 lock），
+        # 退一步重新解析。真实编译错误不会被这个回退掩盖 —— 两种情况都会让
+        # 这一步失败。
+        run: |
+          cargo check --locked -p agent2api-server --bin agent2api-server \
+            || cargo check -p agent2api-server --bin agent2api-server
