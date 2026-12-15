@@ -1,0 +1,70 @@
+name: rust-tests
+
+# 私有仓的 rust-tests 需要付费分钟数，本公开仓有免费额度：
+# 同一条测试在这里跑，仍然检出私有源码，只是流水线配置住在公开仓。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓的分支 / 标签 / 提交（默认 main）'
+        required: false
+        default: 'main'
+        type: string
+      filter:
+        description: '可选：cargo test 的用例过滤串（留空跑全量）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-tests-${{ inputs.ref }}-${{ inputs.filter }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  server:
+    name: 服务端单元测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出私有源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+          cache-on-failure: true
+
+      - name: 运行服务端单元测试
+        run: |
+          if [ -n "${{ inputs.filter }}" ]; then
+            node scripts/cargo-test.mjs "${{ inputs.filter }}"
+          else
+            node scripts/cargo-test.mjs
+          fi
+
+      - name: 检查服务端可执行入口编译
+        working-directory: desktop-tauri/src-tauri
+        run: cargo check --locked -p agent2api-server --bin agent2api-server
