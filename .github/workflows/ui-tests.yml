@@ -1,0 +1,45 @@
+name: ui-tests
+
+# 代理页的分组 / 批量测速是纯 TS 模型层，可直接在 Node 里断言。
+# 私有仓 Actions 受计费限制，这里跑（同样检出私有源码）。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有仓的分支 / 标签 / 提交（默认 main）'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: 前端模型测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出私有源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/ui-islands/package-lock.json
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/ui-islands ci
+
+      - name: 分组与批量测速模型测试
+        run: npm run test:ui
