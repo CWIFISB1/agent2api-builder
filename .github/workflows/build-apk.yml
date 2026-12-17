@@ -335,10 +335,16 @@ jobs:
               app_js = apk.read('assets/gateway-ui/app.js').decode('utf-8')
               assert 'agent2api:android-tool' in app_js, 'console must handle the Android toolbar message'
               assert "showCategory?.('guard')" in app_js, 'console must open the standalone guard category'
-              islands = apk.read('assets/gateway-ui/islands/ui.js').decode('utf-8')
-              assert '平台守卫' in islands, 'guard settings category is missing from the bundled console'
-              assert '多模态 / 能力' in islands, 'custom provider capability column is missing'
-              assert '拉黑' in islands, 'custom provider blocklist control is missing'
+              # 上游 v3.7.x 把 models-fetch-modal 改成跨页懒加载（island-registry 的
+              # registerLazyGlobal + import()），所以「多模态 / 能力」与「拉黑」不再在主包
+              # ui.js 里，而在独立 chunk 中。断言改为扫 islands 下全部 js 产物。
+              islands_all = '\n'.join(
+                  apk.read(n).decode('utf-8') for n in apk.namelist()
+                  if n.startswith('assets/gateway-ui/islands/') and n.endswith('.js')
+              )
+              assert '平台守卫' in islands_all, 'guard settings category is missing from the bundled console'
+              assert '多模态 / 能力' in islands_all, 'custom provider capability column is missing'
+              assert '拉黑' in islands_all, 'custom provider blocklist control is missing'
               print('Verified Android toolbar entries, key viewer bridge and guard settings category')
           expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
           assert data == expected, 'packaging changed the kernel'
