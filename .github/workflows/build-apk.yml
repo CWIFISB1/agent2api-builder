@@ -342,7 +342,7 @@ jobs:
                   apk.read(n).decode('utf-8') for n in apk.namelist()
                   if n.startswith('assets/gateway-ui/islands/') and n.endswith('.js')
               )
-              assert '平台守卫' in islands_all, 'guard settings category is missing from the bundled console'
+              assert '统一破甲' in islands_all, 'unified armor settings category is missing from the bundled console'
               assert '多模态 / 能力' in islands_all, 'custom provider capability column is missing'
               assert '拉黑' in islands_all, 'custom provider blocklist control is missing'
               print('Verified Android toolbar entries, key viewer bridge and guard settings category')
