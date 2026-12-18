@@ -65,6 +65,13 @@ jobs:
             node scripts/cargo-test.mjs
           fi
 
+      - name: Upload generated Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-cargo-lock
+          path: desktop-tauri/src-tauri/Cargo.lock
+          if-no-files-found: error
+
       - name: 检查服务端可执行入口编译
         working-directory: desktop-tauri/src-tauri
         # `--locked` 优先；若 Cargo.toml 新增了依赖而 Cargo.lock 尚未更新
