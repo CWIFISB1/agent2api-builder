@@ -186,7 +186,12 @@ jobs:
           sha256sum "$cached" desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libcloudflared.so'
 
-      # 网关内核：静态链接 musl，彻底摆脱 bionic libc 的 longjmp 指针认证。
+            # Android 代理内核：固定版本、双 SHA 校验后随 APK 投放。
+      # layout::bundled() 只在该文件存在时把 mihomo 视为内置，不能只依赖 Rust 源码。
+      - name: 准备 Android mihomo 代理内核
+        run: bash scripts/prepare-android-mihomo.sh
+
+# 网关内核：静态链接 musl，彻底摆脱 bionic libc 的 longjmp 指针认证。
       # 具体构建/校验逻辑全部在源码仓的 scripts/build-android-gateway.sh，
       # 这里只负责准备 Rust 工具链并调用它 —— 改构建逻辑不用动 YAML。
       - name: 构建 arm64 内嵌网关（静态 musl）
