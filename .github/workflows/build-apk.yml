@@ -196,13 +196,14 @@ jobs:
       # 这里只负责准备 Rust 工具链并调用它 —— 改构建逻辑不用动 YAML。
       - name: 构建 arm64 内嵌网关（静态 musl）
         env:
-          CARGO_BUILD_JOBS: 2
+          CARGO_BUILD_JOBS: 4
           CARGO_TERM_COLOR: never
+          RUST_BACKTRACE: 1
         run: |
           set -euo pipefail
           # musl 交叉工具链由脚本自己下载缓存（musl.cc 的 aarch64 预编译包）。
           # NDK 只用来拿 llvm-strip / llvm-readelf。
-          bash scripts/build-android-gateway.sh
+          timeout --signal=TERM --kill-after=60s 1800s bash -x scripts/build-android-gateway.sh
 
       - name: 还原 APK 签名密钥
         env:
