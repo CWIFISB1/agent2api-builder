@@ -239,6 +239,7 @@ jobs:
 
       - name: 构建 APK
         run: |
+          set -euxo pipefail
           cd desktop-tauri/mobile/android
 
           # gradle.properties 里的 org.gradle.java.home 是本机 Windows 路径，
