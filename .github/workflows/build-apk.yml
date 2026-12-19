@@ -105,8 +105,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            desktop-tauri/src-tauri/target/aarch64-unknown-linux-musl
-            desktop-tauri/src-tauri/target/release
+            target/aarch64-unknown-linux-musl
+            target/release
           key: gateway-musl-${{ runner.os }}-${{ hashFiles('desktop-tauri/src-tauri/Cargo.lock', 'desktop-tauri/src-tauri/server/Cargo.toml', 'scripts/build-android-gateway.sh') }}
           restore-keys: |
             gateway-musl-${{ runner.os }}-
