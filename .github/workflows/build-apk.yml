@@ -338,6 +338,17 @@ jobs:
               assert tunnel[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', tunnel, 16) == (3, 183), 'cloudflared must stay an arm64 PIE'
               assert b'.debug_info' not in tunnel, 'cloudflared still carries debug info'
               assert len(tunnel) < 40953432, 'cloudflared was not slimmed'
+              # Android 15+ 的 16 KiB page-size 设备要求所有 JNI ELF 的 PT_LOAD
+              # 段至少 16 KiB 对齐；逐个检查，而非只查 mihomo 主程序。
+              for so_name in [entry, bun_entry, tunnel_entry, 'lib/arm64-v8a/libmihomo.so']:
+                  so_data = apk.read(so_name)
+                  phoff = struct.unpack_from('<Q', so_data, 32)[0]
+                  phentsize, phnum = struct.unpack_from('<HH', so_data, 54)
+                  for index in range(phnum):
+                      ph = struct.unpack_from('<IIQQQQQQ', so_data, phoff + index * phentsize)
+                      if ph[0] == 1:
+                          assert ph[7] >= 16384, f'{so_name} PT_LOAD is not 16 KiB aligned: {ph[7]}'
+
               assert 'assets/third-party/CloudflaredTunnel-LICENSE.txt' in apk.namelist(), 'Missing upstream MIT license'
               print('Verified pinned Cloudflare Tunnel arm64 native library')
               mobile = apk.read('assets/public/mobile.js').decode('utf-8')
