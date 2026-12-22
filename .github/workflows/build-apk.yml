@@ -197,17 +197,6 @@ jobs:
       - name: 准备 Android mihomo 代理内核
         run: bash scripts/prepare-android-mihomo.sh
 
-      # 设备实测发现上游 libmihomo.so 的可执行段残留 2 条 paciasp 和 1 条 autiasp；
-      # 与 Bun 一样使用源码仓的确定性 ELF 指令改写，并立即复检，避免 Android PAC
-      # key 状态差异导致内核启动/返回路径 SIGILL。
-      - name: 清理 mihomo 运行时的指针认证
-        run: |
-          set -euo pipefail
-          kernel=desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
-          test -s "$kernel"
-          python3 scripts/strip-pac.py "$kernel"
-          python3 scripts/strip-pac.py --check "$kernel"
-
 # 网关内核：静态链接 musl，彻底摆脱 bionic libc 的 longjmp 指针认证。
       # 具体构建/校验逻辑全部在源码仓的 scripts/build-android-gateway.sh，
       # 这里只负责准备 Rust 工具链并调用它 —— 改构建逻辑不用动 YAML。
@@ -283,6 +272,12 @@ jobs:
           cd ..
           npm run build:apk
           cd android
+          # cap sync android runs during npm run build:apk and may refresh native assets.
+          # Strip mihomo only after sync so Gradle packages the exact rewritten JNI file.
+          kernel=app/src/main/jniLibs/arm64-v8a/libmihomo.so
+          test -s "$kernel"
+          python3 ../../../../scripts/strip-pac.py "$kernel"
+          python3 ../../../../scripts/strip-pac.py --check "$kernel"
           ./gradlew assembleRelease --no-daemon
 
       - name: 打包并生成校验和
