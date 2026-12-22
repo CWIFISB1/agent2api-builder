@@ -184,6 +184,12 @@ jobs:
           unzip -p "$apk" lib/arm64-v8a/libcloudflared.so > desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           test -s desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           sha256sum "$cached" desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          # 上游 APK 里的 cloudflared 带 ~11.7 MB 的 .debug_* 段（占 29%），
+          # 运行期完全用不到，装进 APK 只会白占体积和首次加载 IO，这里清掉。
+          STRIP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          test -x "$STRIP"
+          "$STRIP" --strip-debug desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          sha256sum desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libcloudflared.so
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libcloudflared.so'
 
             # Android 代理内核：固定版本、双 SHA 校验后随 APK 投放。
@@ -326,7 +332,12 @@ jobs:
               tunnel_entry = 'lib/arm64-v8a/libcloudflared.so'
               assert tunnel_entry in apk.namelist(), 'APK is missing the Cloudflare Tunnel native library'
               assert apk.getinfo(tunnel_entry).compress_type == zipfile.ZIP_DEFLATED, 'cloudflared must be extracted by Android'
-              assert hashlib.sha256(apk.read(tunnel_entry)).hexdigest() == '3970446dd81a0cc3eaec9fa87d8086bbebaa0860a27904b53bdc41f5c5e15c5a', 'cloudflared native library checksum mismatch'
+              # 已在「准备 Cloudflare Tunnel native runtime」阶段做过 --strip-debug，
+              # 这里校验的是瘦身后的产物：必须仍是 ELF64 arm64 PIE、无调试段。
+              tunnel = apk.read(tunnel_entry)
+              assert tunnel[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', tunnel, 16) == (3, 183), 'cloudflared must stay an arm64 PIE'
+              assert b'.debug_info' not in tunnel, 'cloudflared still carries debug info'
+              assert len(tunnel) < 40953432, 'cloudflared was not slimmed'
               assert 'assets/third-party/CloudflaredTunnel-LICENSE.txt' in apk.namelist(), 'Missing upstream MIT license'
               print('Verified pinned Cloudflare Tunnel arm64 native library')
               mobile = apk.read('assets/public/mobile.js').decode('utf-8')
