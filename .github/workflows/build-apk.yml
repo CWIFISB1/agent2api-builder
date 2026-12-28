@@ -394,13 +394,14 @@ jobs:
               assert 'assets/gateway-ui.version' in apk.namelist(), 'APK is missing the console version'
               print('Verified bundled official Android Bun 1.4.2 and complete console')
 
-              # 本轮自研入口：工具栏两个按钮 → iframe 消息 → Key 面板 / 独立守卫分类
-              key_viewer = apk.read('assets/gateway-ui/key-viewer.js').decode('utf-8')
-              assert "invoke('api_request'" in key_viewer, 'key viewer must use the management API bridge'
-              assert 'credentials' not in key_viewer.split('invoke(')[0][-400:], 'key viewer must not fall back to same-origin fetch'
+              # 自研入口：工具栏「统一破甲」→ iframe 消息 → 独立守卫分类。
+              # v7.5.2 起「账号 Key」工具栏按钮与 key-viewer.js 已整体移除（用户确认下版本取消），
+              # 因此不再断言 key-viewer.js 存在，反过来断言它确实没被打进包。
+              assert 'assets/gateway-ui/key-viewer.js' not in apk.namelist(), 'key viewer must stay removed from the bundled console'
               app_js = apk.read('assets/gateway-ui/app.js').decode('utf-8')
               assert 'agent2api:android-tool' in app_js, 'console must handle the Android toolbar message'
               assert "showCategory?.('guard')" in app_js, 'console must open the standalone guard category'
+              assert 'account-key' not in app_js, 'account-key toolbar branch must stay removed'
               # 上游 v3.7.x 把 models-fetch-modal 改成跨页懒加载（island-registry 的
               # registerLazyGlobal + import()），所以「多模态 / 能力」与「拉黑」不再在主包
               # ui.js 里，而在独立 chunk 中。断言改为扫 islands 下全部 js 产物。
@@ -411,7 +412,7 @@ jobs:
               assert '统一破甲' in islands_all, 'unified armor settings category is missing from the bundled console'
               assert '多模态 / 能力' in islands_all, 'custom provider capability column is missing'
               assert '拉黑' in islands_all, 'custom provider blocklist control is missing'
-              print('Verified Android toolbar entries, key viewer bridge and guard settings category')
+              print('Verified Android toolbar entries and guard settings category (key viewer removed)')
           expected = Path('desktop-tauri/mobile/android/app/src/main/jniLibs/arm64-v8a/libagent2api_gateway.so').read_bytes()
           assert data == expected, 'packaging changed the kernel'
           # 最后一道门：直接对 APK 里的内核副本跑 PAC 检查。beta.6 的构建步骤虽然
